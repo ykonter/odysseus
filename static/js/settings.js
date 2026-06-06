@@ -667,6 +667,189 @@ async function initTeacherModel() {
   });
 }
 
+/* ── Language Routing ── */
+async function initLangRouting() {
+  var toggle = el('set-langRoutingToggle');
+  var list = el('set-langRoutingList');
+  var addBtn = el('set-langRoutingAdd');
+  var msg = el('set-langRoutingMsg');
+  if (!list || !addBtn) return;
+
+  var LANGUAGES = [
+    { code: 'en', name: 'English' },
+    { code: 'nl', name: 'Dutch' },
+    { code: 'fr', name: 'French' },
+    { code: 'de', name: 'German' },
+    { code: 'es', name: 'Spanish' },
+    { code: 'it', name: 'Italian' },
+    { code: 'pt', name: 'Portuguese' },
+    { code: 'pl', name: 'Polish' },
+    { code: 'ru', name: 'Russian' },
+    { code: 'ja', name: 'Japanese' },
+    { code: 'ko', name: 'Korean' },
+    { code: 'zh', name: 'Chinese' },
+    { code: 'ar', name: 'Arabic' },
+    { code: 'tr', name: 'Turkish' },
+    { code: 'sv', name: 'Swedish' },
+    { code: 'da', name: 'Danish' },
+    { code: 'fi', name: 'Finnish' },
+    { code: 'no', name: 'Norwegian' },
+    { code: 'cs', name: 'Czech' },
+    { code: 'hu', name: 'Hungarian' },
+    { code: 'ro', name: 'Romanian' },
+    { code: 'el', name: 'Greek' },
+    { code: 'he', name: 'Hebrew' },
+    { code: 'th', name: 'Thai' },
+    { code: 'vi', name: 'Vietnamese' },
+  ];
+  var _endpoints = [];
+  var _routing = []; // [{lang, endpoint_id, model}]
+
+  function enabledEps() {
+    return _endpoints.filter(function(e) { return e.is_enabled; });
+  }
+
+  function fillModels(selectEl, epId, selected) {
+    while (selectEl.options.length) selectEl.remove(0);
+    var ep = _endpoints.find(function(e) { return e.id === epId; });
+    if (ep && ep.models) {
+      sortModelIds(ep.models).forEach(function(m) {
+        var o = document.createElement('option');
+        o.value = m;
+        o.textContent = m.split('/').pop();
+        selectEl.appendChild(o);
+      });
+    }
+    if (selected) selectEl.value = selected;
+  }
+
+  async function save() {
+    var clean = _routing.filter(function(r) { return r.lang && r.model; });
+    try {
+      await fetch('/api/auth/settings', { method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          language_routing: {
+            enabled: toggle ? toggle.checked : true,
+            routing: clean,
+          }
+        })
+      });
+      if (msg) {
+        msg.textContent = clean.length ? 'Saved' : 'Disabled';
+        msg.style.color = '';
+        setTimeout(function() { if (msg) msg.textContent = ''; }, 2000);
+      }
+    } catch (e) { console.warn('[langRouting] save failed', e); }
+  }
+
+  function render() {
+    list.innerHTML = '';
+    _routing.forEach(function(r, idx) {
+      var row = document.createElement('div');
+      row.className = 'settings-fallback-row';
+
+      var num = document.createElement('span');
+      num.className = 'settings-fallback-num';
+      num.textContent = (idx + 1) + '.';
+
+      var langS = document.createElement('select');
+      langS.className = 'settings-select';
+      langS.style.width = '140px';
+      LANGUAGES.forEach(function(l) {
+        var o = document.createElement('option');
+        o.value = l.code;
+        o.textContent = l.name;
+        langS.appendChild(o);
+      });
+      langS.value = r.lang || '';
+
+      var epS = document.createElement('select');
+      epS.className = 'settings-select';
+      var blank = document.createElement('option');
+      blank.value = '';
+      blank.textContent = 'Default endpoint';
+      epS.appendChild(blank);
+      enabledEps().forEach(function(ep) {
+        var o = document.createElement('option');
+        o.value = ep.id;
+        o.textContent = ep.name + (ep.online ? '' : ' (offline)');
+        epS.appendChild(o);
+      });
+      epS.value = r.endpoint_id || '';
+
+      var mS = document.createElement('select');
+      mS.className = 'settings-select';
+      fillModels(mS, epS.value, r.model);
+
+      r.lang = langS.value;
+      r.endpoint_id = epS.value;
+      r.model = mS.value;
+
+      langS.addEventListener('change', function() {
+        r.lang = langS.value;
+        // Re-check if this lang is already taken
+        save();
+      });
+      epS.addEventListener('change', function() {
+        r.endpoint_id = epS.value;
+        fillModels(mS, epS.value, '');
+        r.model = mS.value;
+        save();
+      });
+      mS.addEventListener('change', function() { r.model = mS.value; save(); });
+
+      var rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'settings-fallback-remove';
+      rm.title = 'Remove language';
+      rm.innerHTML = '&times;';
+      rm.addEventListener('click', function() {
+        _routing.splice(idx, 1);
+        render();
+        save();
+      });
+
+      row.appendChild(num);
+      row.appendChild(langS);
+      row.appendChild(epS);
+      row.appendChild(mS);
+      row.appendChild(rm);
+      list.appendChild(row);
+    });
+  }
+
+  addBtn.addEventListener('click', function() {
+    var used = _routing.map(function(r) { return r.lang; });
+    var firstAvail = LANGUAGES.find(function(l) { return used.indexOf(l.code) < 0; });
+    _routing.push({ lang: firstAvail ? firstAvail.code : 'en', endpoint_id: '', model: '' });
+    render();
+    save();
+  });
+
+  // Load initial data
+  try {
+    _endpoints = await _fetchModelEndpoints();
+  } catch (e) { console.warn('[langRouting] failed to load endpoints', e); }
+  try {
+    var res = await fetch('/api/auth/settings', { credentials: 'same-origin' });
+    var settings = await res.json();
+    var lr = settings.language_routing || {};
+    if (toggle) toggle.checked = lr.enabled !== false;
+    _routing = (lr.routing || []).slice();
+  } catch (e) { console.warn('[langRouting] failed to load settings', e); }
+  render();
+
+  if (toggle) {
+    toggle.addEventListener('change', save);
+  }
+
+  _registerAiEndpointRefresh(function(endpoints) {
+    _endpoints = endpoints;
+    render();
+  });
+}
+
 /* ── Image Generation ── */
 async function initImageSettings() {
   const modelSel = el('set-imgModelSelect');
@@ -2180,6 +2363,7 @@ function initAll() {
   initialized = true;
   initDefaultChat();
   initTeacherModel();
+  initLangRouting();
   initUtilityModel();
   initImageSettings();
   initVisionSettings();

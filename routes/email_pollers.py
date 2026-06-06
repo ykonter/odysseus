@@ -30,6 +30,7 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
 from src.llm_core import llm_call_async
+from src.language_router import resolve_for_language, detect_language, inject_language_instruction
 
 from routes.email_helpers import (
     _strip_think, _extract_reply, _apply_email_style_mechanics, _load_settings, _save_settings, _get_email_config,
@@ -395,9 +396,20 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                     req_headers.update(headers)
 
                 if need_sum:
-                    tok_key = "max_completion_tokens" if _uses_max_completion_tokens(model) else "max_tokens"
+                    # Language-aware routing: detect the email's language and, when a
+                    # per-language model is configured, summarize with it (and request
+                    # the summary in that language). Falls back to the utility model.
+                    _sum_text = f"{subject or ''}\n{body or ''}"
+                    _sum_url, _sum_model, _sum_headers = resolve_for_language(_sum_text, slot_prefix="utility")
+                    if not (_sum_url and _sum_model):
+                        _sum_url, _sum_model, _sum_headers = url, model, headers
+                    _sum_req_headers = {"Content-Type": "application/json"}
+                    if _sum_headers:
+                        _sum_req_headers.update(_sum_headers)
+                    _sum_lang = detect_language(_sum_text)
+                    tok_key = "max_completion_tokens" if _uses_max_completion_tokens(_sum_model) else "max_tokens"
                     payload = {
-                        "model": model,
+                        "model": _sum_model,
                         "messages": [
                             {"role": "system", "content": "You are an email summarizer. Format: 1-3 short bullet points (use '- '). Cover: main point, action items, deadlines. If the email has attachments (marked '--- ATTACHMENTS ---'), USE THEIR CONTENTS — pull out invoice totals, deadlines, key clauses, any concrete numbers/dates in PDFs/docs, and reflect them in the bullets. Be terse.\n\nOUTPUT FORMAT: Put ONLY the bullet points between these exact markers, each on its own line:\n<<<SUMMARY>>>\n- ...\n<<<END>>>\nAny reasoning or planning must come BEFORE <<<SUMMARY>>> (ideally inside <think>...</think>). Only the text between the markers is kept."},
                             {"role": "user", "content": f"From: {sender}\nSubject: {subject}\n\n{body_for_llm[:12000]}\n\n---\n\nSummarize the email. Output the bullets between <<<SUMMARY>>> and <<<END>>>."},
@@ -407,13 +419,17 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                         "stream": False,
                     }
                     # Reasoning models (o1/o3/o4/gpt-5) reject an explicit temperature.
-                    if _restricts_temperature(model):
+                    if _restricts_temperature(_sum_model):
                         payload.pop("temperature", None)
+                    # When routed to a per-language model, ask for the summary in that language.
+                    if _sum_lang and _sum_lang != "en":
+                        payload["messages"][0]["content"] = inject_language_instruction(
+                            payload["messages"][0]["content"], _sum_lang)
                     try:
                         # Use to_thread so this sync HTTP call doesn't freeze
                         # the entire event loop while the LLM thinks (240s).
                         resp = await asyncio.to_thread(
-                            _req.post, url, json=payload, headers=req_headers, timeout=240
+                            _req.post, _sum_url, json=payload, headers=_sum_req_headers, timeout=240
                         )
                         if resp.ok:
                             rdata = resp.json()
@@ -430,7 +446,7 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                                     INSERT OR REPLACE INTO email_summaries
                                     (message_id, owner, uid, folder, subject, sender, summary, model_used, created_at)
                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """, (message_id, account_owner or "", uid.decode() if isinstance(uid, bytes) else str(uid), _folder, subject, sender, summary, model, datetime.utcnow().isoformat()))
+                                """, (message_id, account_owner or "", uid.decode() if isinstance(uid, bytes) else str(uid), _folder, subject, sender, summary, _sum_model, datetime.utcnow().isoformat()))
                                 _c.commit()
                                 _c.close()
                                 _sum_existing.add(message_id)
@@ -457,14 +473,28 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                     if context_snippets:
                         sys_prompt += "\n\nRELEVANT CONTEXT FROM PAST EMAILS AND CONTACTS:\n" + "\n\n---\n\n".join(context_snippets[:5])
                     try:
+                        # Language-aware routing on clean text (subject+body only, no
+                        # English boilerplate), symmetric with the summary path: pick the
+                        # per-language model if configured, else the default chat model,
+                        # and ask for the reply in the email's language.
+                        _reply_text = f"{subject or ''}\n{body or ''}"
+                        _reply_url, _reply_model, _reply_headers = resolve_for_language(_reply_text, slot_prefix="default")
+                        if not (_reply_url and _reply_model):
+                            _reply_url, _reply_model, _reply_headers = url, model, headers
+                        _reply_req_headers = {"Content-Type": "application/json"}
+                        if _reply_headers:
+                            _reply_req_headers.update(_reply_headers)
+                        _reply_lang = detect_language(_reply_text)
+                        if _reply_lang and _reply_lang != "en":
+                            sys_prompt = inject_language_instruction(sys_prompt, _reply_lang)
                         reply = await llm_call_async(
-                            url=url, model=model,
+                            url=_reply_url, model=_reply_model,
                             messages=[
                                 {"role": "system", "content": sys_prompt},
                                 {"role": "user", "content": f"Original email:\nFrom: {sender}\nSubject: {subject}\n\n{body_for_llm[:12000]}\n\nDraft a reply. Return only the reply body text."},
                             ],
                             temperature=0.7, max_tokens=1024,
-                            headers=req_headers, timeout=90,
+                            headers=_reply_req_headers, timeout=90,
                         )
                         reply = _apply_email_style_mechanics(_extract_reply(reply or ""))
                         if reply:
@@ -473,7 +503,7 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
                                 INSERT OR REPLACE INTO email_ai_replies
                                 (message_id, owner, uid, folder, reply, model_used, created_at)
                                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """, (message_id, account_owner or "", uid.decode() if isinstance(uid, bytes) else str(uid), _folder, reply, model, datetime.utcnow().isoformat()))
+                            """, (message_id, account_owner or "", uid.decode() if isinstance(uid, bytes) else str(uid), _folder, reply, _reply_model, datetime.utcnow().isoformat()))
                             _c.commit()
                             _c.close()
                             _reply_existing.add(message_id)

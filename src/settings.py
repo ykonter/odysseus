@@ -172,6 +172,12 @@ DEFAULT_SETTINGS = {
         "admin_panel": "ctrl+shift+u",
         "cancel": "escape",
     },
+    # Language-aware model routing: detect input language and route to
+    # a per-language model. `routing` is a list of {lang, endpoint_id, model}.
+    "language_routing": {
+        "enabled": False,
+        "routing": [],
+    },
 }
 
 DEFAULT_FEATURES = {

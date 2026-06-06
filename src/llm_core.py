@@ -974,7 +974,9 @@ def normalize_model_id(endpoint_url: str, requested: str, timeout: int = LLMConf
 
 def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LLMConfig.DEFAULT_TEMPERATURE,
              max_tokens: int = LLMConfig.DEFAULT_MAX_TOKENS, headers: Optional[Dict] = None, 
-             timeout: int = LLMConfig.DEFAULT_TIMEOUT, prompt_type: Optional[str] = None) -> str:
+             timeout: int = LLMConfig.DEFAULT_TIMEOUT, prompt_type: Optional[str] = None,
+             auto_language_route: bool = False,
+             slot_prefix: str = "default") -> str:
     """Synchronous LLM call with optional prompt type enhancement."""
     h = _provider_headers(_detect_provider(url))
     # Tolerate headers that arrive as a JSON string (some sessions stored them
@@ -1002,6 +1004,39 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
         messages_copy = [{"role": "system", "content": "\n\n".join(sys_parts)}] + non_sys
     else:
         messages_copy = non_sys
+
+    # ── Language-aware model routing ──
+    if auto_language_route:
+        user_text = ""
+        for m in reversed(messages_copy):
+            if m.get("role") == "user":
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                    user_text = " ".join(text_parts)
+                else:
+                    user_text = str(content) if content else ""
+                break
+        if user_text:
+            from src.language_router import resolve_for_language, inject_language_instruction, detect_language
+            lr_url, lr_model, lr_headers = resolve_for_language(user_text, slot_prefix=slot_prefix)
+            if lr_url and lr_model and (lr_url != url or lr_model != model):
+                logger.info(
+                    "[lang routing] %s → switching to %s/%s (was %s/%s)",
+                    detect_language(user_text), lr_url, lr_model, url, model,
+                )
+                url, model = lr_url, lr_model
+                if lr_headers:
+                    headers = lr_headers
+            detected_lang = detect_language(user_text)
+            if detected_lang and detected_lang != "en":
+                lang_instruction = inject_language_instruction("", detected_lang).strip()
+                if lang_instruction:
+                    sys_content = messages_copy[0].get("content", "") if messages_copy and messages_copy[0].get("role") == "system" else ""
+                    if sys_content:
+                        messages_copy[0]["content"] = sys_content + "\n\n" + lang_instruction
+                    else:
+                        messages_copy.insert(0, {"role": "system", "content": lang_instruction})
 
     provider = _detect_provider(url)
     cache_key = _get_cache_key(url, model, messages_copy, temperature, max_tokens)
@@ -1131,7 +1166,9 @@ async def llm_call_async(
     headers: Optional[Dict] = None,
     timeout: int = LLMConfig.STREAM_TIMEOUT,
     max_retries: int = LLMConfig.MAX_RETRIES,
-    prompt_type: Optional[str] = None
+    prompt_type: Optional[str] = None,
+    auto_language_route: bool = False,
+    slot_prefix: str = "default",
 ) -> str:
     """Asynchronous LLM call using httpx with connection pooling, timeout, retry logic, and performance logging."""
     provider = _detect_provider(url)
@@ -1149,6 +1186,43 @@ async def llm_call_async(
         messages_copy = [{"role": "system", "content": "\n\n".join(sys_parts)}] + non_sys
     else:
         messages_copy = non_sys
+
+    # ── Language-aware model routing ──
+    if auto_language_route:
+        # Find the last user message for language detection
+        user_text = ""
+        for m in reversed(messages_copy):
+            if m.get("role") == "user":
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    # Multi-modal message: extract text parts
+                    text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                    user_text = " ".join(text_parts)
+                else:
+                    user_text = str(content) if content else ""
+                break
+        if user_text:
+            from src.language_router import resolve_for_language, inject_language_instruction, detect_language
+            lr_url, lr_model, lr_headers = resolve_for_language(user_text, slot_prefix=slot_prefix)
+            if lr_url and lr_model and (lr_url != url or lr_model != model):
+                logger.info(
+                    "[lang routing] %s → switching to %s/%s (was %s/%s)",
+                    detect_language(user_text), lr_url, lr_model, url, model,
+                )
+                url, model = lr_url, lr_model
+                if lr_headers:
+                    headers = lr_headers
+                provider = _detect_provider(url)
+            # Inject language instruction into system prompt
+            detected_lang = detect_language(user_text)
+            if detected_lang and detected_lang != "en":
+                lang_instruction = inject_language_instruction("", detected_lang).strip()
+                if lang_instruction:
+                    sys_content = messages_copy[0].get("content", "") if messages_copy and messages_copy[0].get("role") == "system" else ""
+                    if sys_content:
+                        messages_copy[0]["content"] = sys_content + "\n\n" + lang_instruction
+                    else:
+                        messages_copy.insert(0, {"role": "system", "content": lang_instruction})
 
     cache_key = _get_cache_key(url, model, messages_copy, temperature, max_tokens)
     cached_response = _get_cached_response(cache_key)
